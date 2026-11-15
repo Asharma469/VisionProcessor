@@ -25,6 +25,14 @@ void apply_tone_mapping(const uint8_t *src, uint8_t *dst, int size) {
     }
 }
 
+// 2. Selective Egress Evaluation: Structural Frame Difference Checking
+int evaluate_frame_difference(const uint8_t *prev, const uint8_t *curr, int size) {
+    long accum_diff = 0;
+    for (int i = 0; i < size; i++) {
+        accum_diff += abs((int)curr[i] - (int)prev[i]);
+    }
+    return (int)(accum_diff / size);
+}
 
 int main() {
     printf("=====================================================\n");
@@ -35,6 +43,10 @@ int main() {
 
     static FrameBuffer raw_frame;
     static FrameBuffer conditioned_frame;
+    static FrameBuffer prev_frame;
+
+    int saved_count = 0;
+    int discarded_count = 0;
 
     for (int f = 0; f < NUM_FRAMES; f++) {
         // Step A: Synthetic Frame Ingest (simulating sensor array intake)
@@ -45,15 +57,33 @@ int main() {
         // Step B: In-Line Tone Mapping Conditioning
         apply_tone_mapping(raw_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
 
-        // Step C: Save the frame for test
-        printf("Frame %d processed.\n", 
-                    f + 1);
+        // Step C: Frame Evaluation & Egress Logic
+        if (f == 0) {
+            printf("Frame %d: Initial Keyframe -> STORED in Frame Buffer.\n", f + 1);
+            saved_count++;
+        } else {
+            int diff = evaluate_frame_difference(prev_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
+            if (diff > DIFF_THRESHOLD) {
+                printf("Frame %d: Mean Delta = %d (> Threshold %d) -> SAVED (Screenshot/Egress).\n", 
+                       f + 1, diff, DIFF_THRESHOLD);
+                saved_count++;
+            } else {
+                printf("Frame %d: Mean Delta = %d (<= Threshold %d) -> DISCARDED.\n", 
+                       f + 1, diff, DIFF_THRESHOLD);
+                discarded_count++;
+            }
+        }
+
+        // Update previous frame state buffer
+        for (int i = 0; i < FRAME_SIZE; i++) {
+            prev_frame.pixels[i] = conditioned_frame.pixels[i];
+        }
     }
 
     printf("\n=====================================================\n");
     printf("   IFPU Benchmark Processing Complete                \n");
-    printf("   Total Frames processed: %d |     \n", 
-           NUM_FRAMES);
+    printf("   Total Frames: %d | Saved: %d | Discarded: %d     \n", 
+           NUM_FRAMES, saved_count, discarded_count);
     printf("=====================================================\n");
 
     return 0;
