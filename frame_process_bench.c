@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <math.h>
+#include <errno.h>
+#include "bmp_writer.h"
 
 #define FRAME_WIDTH   128
 #define FRAME_HEIGHT  128
@@ -13,6 +15,40 @@
 typedef struct {
     uint8_t pixels[FRAME_SIZE];
 } FrameBuffer;
+
+int write_frame_screenshots(const FrameBuffer *raw_frame,
+                            const FrameBuffer *conditioned_frame,
+                            int frame_number) {
+    if (raw_frame == NULL || conditioned_frame == NULL || frame_number < 1) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    char raw_filename[64];
+    char conditioned_filename[64];
+    int raw_name_length = snprintf(raw_filename, sizeof(raw_filename),
+                                   "screenshots/frame_raw_%d.bmp", frame_number);
+    int conditioned_name_length = snprintf(conditioned_filename, sizeof(conditioned_filename),
+                                           "screenshots/frame_conditioned_%d.bmp", frame_number);
+    if (raw_name_length < 0 || (size_t)raw_name_length >= sizeof(raw_filename) ||
+        conditioned_name_length < 0 ||
+        (size_t)conditioned_name_length >= sizeof(conditioned_filename)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    if (write_bmp(raw_filename, raw_frame->pixels, FRAME_WIDTH, FRAME_HEIGHT) != 0) {
+        return -1;
+    }
+    if (write_bmp(conditioned_filename, conditioned_frame->pixels,
+                  FRAME_WIDTH, FRAME_HEIGHT) != 0) {
+        return -1;
+    }
+
+    printf("Wrote %s and %s for visual comparison.\n",
+           raw_filename, conditioned_filename);
+    return 0;
+}
 
 // 1. In-Line Image Conditioning: Lightweight Tone Mapping (Hansen et al., 2019)
 void apply_tone_mapping(const uint8_t *src, uint8_t *dst, int size) {
@@ -57,6 +93,12 @@ int main() {
         // Step B: In-Line Tone Mapping Conditioning
         apply_tone_mapping(raw_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
 
+        // Extra Step B.5: Save the raw and conditioned frames for visual inspection
+        if (write_frame_screenshots(&raw_frame, &conditioned_frame, f + 1) != 0) {
+            perror("writing frame screenshots");
+            return EXIT_FAILURE;
+        }
+
         // Step C: Frame Evaluation & Egress Logic
         if (f == 0) {
             printf("Frame %d: Initial Keyframe -> STORED in Frame Buffer.\n", f + 1);
@@ -64,11 +106,11 @@ int main() {
         } else {
             int diff = evaluate_frame_difference(prev_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
             if (diff > DIFF_THRESHOLD) {
-                printf("Frame %d: Mean Delta = %d (> Threshold %d) -> SAVED (Screenshot/Egress).\n", 
+                printf("Frame %d: Mean Delta = %d (> Threshold %d) -> SAVED (Screenshot/Egress).\n",
                        f + 1, diff, DIFF_THRESHOLD);
                 saved_count++;
             } else {
-                printf("Frame %d: Mean Delta = %d (<= Threshold %d) -> DISCARDED.\n", 
+                printf("Frame %d: Mean Delta = %d (<= Threshold %d) -> DISCARDED.\n",
                        f + 1, diff, DIFF_THRESHOLD);
                 discarded_count++;
             }
@@ -82,7 +124,7 @@ int main() {
 
     printf("\n=====================================================\n");
     printf("   IFPU Benchmark Processing Complete                \n");
-    printf("   Total Frames: %d | Saved: %d | Discarded: %d     \n", 
+    printf("   Total Frames: %d | Saved: %d | Discarded: %d     \n",
            NUM_FRAMES, saved_count, discarded_count);
     printf("=====================================================\n");
 
