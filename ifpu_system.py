@@ -15,6 +15,10 @@ parser.add_option('--threads', type='int', default=1,
                   help='Benchmark thread/worker count')
 parser.add_option('--profile', default='mixed',
                   help='Benchmark profile: egress, static, or mixed')
+parser.add_option('--frames', type='int', default=5,
+                  help='Number of benchmark frames')
+parser.add_option('--repeats', type='int', default=2,
+                  help='Compute repetitions per frame')
 (options, args) = parser.parse_args()
 
 if options.num_cpus not in (1, 2, 4):
@@ -23,6 +27,10 @@ if options.threads not in (1, 2, 4):
     parser.error('--threads must be 1, 2, or 4')
 if options.profile not in ('egress', 'static', 'mixed'):
     parser.error('--profile must be egress, static, or mixed')
+if options.frames < 1:
+    parser.error('--frames must be at least 1')
+if options.repeats < 1:
+    parser.error('--repeats must be at least 1')
 
 # 1. Create the base System object
 system = System()
@@ -117,6 +125,10 @@ process.cmd = [
     options.cmd,
     '--threads',
     str(options.threads),
+    '--frames',
+    str(options.frames),
+    '--repeats',
+    str(options.repeats),
     '--profile',
     options.profile
 ]

@@ -5,33 +5,21 @@
 #include <errno.h>
 #include <pthread.h>
 #include <string.h>
+#include <omp.h>
 #include "bmp_writer.h"
 
 #define FRAME_WIDTH   128
 #define FRAME_HEIGHT  128
 #define FRAME_SIZE    (FRAME_WIDTH * FRAME_HEIGHT) // 16,384 bytes (fits within 256 KiB Scratchpad)
 #define NUM_FRAMES    5
+#define DEFAULT_FRAMES 5
+#define DEFAULT_REPEATS 2
 #define TONE_GAIN     1.2f
 #define DIFF_THRESHOLD 15
 
 typedef struct {
     uint8_t pixels[FRAME_SIZE];
 } FrameBuffer;
-
-typedef struct {
-    int start;
-    int end;
-    const uint8_t *src;
-    uint8_t *dst;
-} ToneMapTask;
-
-typedef struct {
-    int start;
-    int end;
-    const uint8_t *prev;
-    const uint8_t *curr;
-    long accum_diff;
-} DifferenceTask;
 
 int write_frame_screenshots(const FrameBuffer *raw_frame,
                             const FrameBuffer *conditioned_frame,
@@ -68,87 +56,32 @@ int write_frame_screenshots(const FrameBuffer *raw_frame,
 }
 
 // 1. In-Line Image Conditioning: Lightweight Tone Mapping (Hansen et al., 2019)
-static void *tone_mapping_worker(void *argument) {
-    ToneMapTask *task = (ToneMapTask *)argument;
-    for (int i = task->start; i < task->end; i++) {
-        float val = task->src[i] / 255.0f;
-        // Non-linear sqrt curve balancing dark/bright pixel distribution
-        float mapped = sqrtf(val) * TONE_GAIN;
-        if (mapped > 1.0f) mapped = 1.0f;
-        task->dst[i] = (uint8_t)(mapped * 255.0f);
-    }
-    return NULL;
-}
-
 void apply_tone_mapping(const uint8_t *src, uint8_t *dst,
-                        int size, int thread_count) {
-    ToneMapTask tasks[4];
-    pthread_t threads[4];
-
-    for (int worker = 0; worker < thread_count; worker++) {
-        tasks[worker].start = worker * size / thread_count;
-        tasks[worker].end = (worker + 1) * size / thread_count;
-        tasks[worker].src = src;
-        tasks[worker].dst = dst;
-    }
-
-    if (thread_count == 1) {
-        tone_mapping_worker(&tasks[0]);
-        return;
-    }
-
-    for (int worker = 0; worker < thread_count; worker++) {
-        if (pthread_create(&threads[worker], NULL,
-                           tone_mapping_worker, &tasks[worker]) != 0) {
-            perror("pthread_create");
-            exit(EXIT_FAILURE);
+                        int size, int thread_count, int repeats) {
+    omp_set_num_threads(thread_count);
+    for (int repeat = 0; repeat < repeats; repeat++) {
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < size; i++) {
+            float val = src[i] / 255.0f;
+            float mapped = sqrtf(val) * TONE_GAIN;
+            if (mapped > 1.0f) mapped = 1.0f;
+            dst[i] = (uint8_t)(mapped * 255.0f);
         }
-    }
-    for (int worker = 0; worker < thread_count; worker++) {
-        pthread_join(threads[worker], NULL);
     }
 }
 
 // 2. Selective Egress Evaluation: Structural Frame Difference Checking
-static void *difference_worker(void *argument) {
-    DifferenceTask *task = (DifferenceTask *)argument;
-    task->accum_diff = 0;
-    for (int i = task->start; i < task->end; i++) {
-        task->accum_diff += abs((int)task->curr[i] - (int)task->prev[i]);
-    }
-    return NULL;
-}
-
 int evaluate_frame_difference(const uint8_t *prev, const uint8_t *curr,
-                              int size, int thread_count) {
-    DifferenceTask tasks[4];
-    pthread_t threads[4];
+                              int size, int thread_count, int repeats) {
+    omp_set_num_threads(thread_count);
     long total_diff = 0;
-
-    for (int worker = 0; worker < thread_count; worker++) {
-        tasks[worker].start = worker * size / thread_count;
-        tasks[worker].end = (worker + 1) * size / thread_count;
-        tasks[worker].prev = prev;
-        tasks[worker].curr = curr;
-    }
-
-    if (thread_count == 1) {
-        difference_worker(&tasks[0]);
-        return (int)(tasks[0].accum_diff / size);
-    }
-
-    for (int worker = 0; worker < thread_count; worker++) {
-        if (pthread_create(&threads[worker], NULL,
-                           difference_worker, &tasks[worker]) != 0) {
-            perror("pthread_create");
-            exit(EXIT_FAILURE);
+    #pragma omp parallel for schedule(static) reduction(+:total_diff)
+    for (int i = 0; i < size; i++) {
+        for (int repeat = 0; repeat < repeats; repeat++) {
+            total_diff += abs((int)curr[i] - (int)prev[i]);
         }
     }
-    for (int worker = 0; worker < thread_count; worker++) {
-        pthread_join(threads[worker], NULL);
-        total_diff += tasks[worker].accum_diff;
-    }
-    return (int)(total_diff / size);
+    return (int)(total_diff / (size * repeats));
 }
 
 static int parse_thread_count(const char *text) {
@@ -165,16 +98,55 @@ static int parse_thread_count(const char *text) {
 
 int main(int argc, char **argv) {
     int thread_count = 1;
-    if (argc > 1) {
-        if (strcmp(argv[1], "--threads") == 0 && argc == 3) {
-            thread_count = parse_thread_count(argv[2]);
+    int frame_count = DEFAULT_FRAMES;
+    int repeats = DEFAULT_REPEATS;
+    const char *profile = "mixed";
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            thread_count = parse_thread_count(argv[++i]);
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            char *end;
+            long value = strtol(argv[++i], &end, 10);
+            if (errno != 0 || *argv[i] == '\0' || *end != '\0' ||
+                value < 1 || value > 100000) {
+                fprintf(stderr, "Invalid --frames value\n");
+                return EXIT_FAILURE;
+            }
+            frame_count = (int)value;
+        } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
+            profile = argv[++i];
+            if (strcmp(profile, "egress") != 0 &&
+                strcmp(profile, "static") != 0 &&
+                strcmp(profile, "mixed") != 0) {
+                fprintf(stderr,
+                        "Invalid profile: %s (use egress, static, or mixed)\n",
+                        profile);
+                return EXIT_FAILURE;
+            }
+        } else if (strcmp(argv[i], "--repeats") == 0 && i + 1 < argc) {
+            char *end;
+            errno = 0;
+            long value = strtol(argv[++i], &end, 10);
+            if (errno != 0 || *argv[i] == '\0' || *end != '\0' ||
+                value < 1 || value > 100000) {
+                fprintf(stderr, "Invalid --repeats value\n");
+                return EXIT_FAILURE;
+            }
+            repeats = (int)value;
+        } else if (strcmp(argv[i], "-h") == 0 ||
+                   strcmp(argv[i], "--help") == 0) {
+            printf("Usage: %s [--threads 1|2|4] [--frames N] "
+                   "[--repeats N] [--profile egress|static|mixed]\n", argv[0]);
+            return EXIT_SUCCESS;
         } else {
             thread_count = -1;
         }
     }
     if (thread_count < 0) {
         fprintf(stderr,
-                "Usage: %s [--threads 1|2|4]\n",
+                "Usage: %s [--threads 1|2|4] [--frames N] "
+                "[--repeats N] [--profile egress|static|mixed]\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -183,8 +155,9 @@ int main(int argc, char **argv) {
     printf("   IFPU Frame Processing Benchmark Initialized      \n");
     printf("=====================================================\n");
     printf("Resolution: %dx%d (%d Bytes per frame)\n", FRAME_WIDTH, FRAME_HEIGHT, FRAME_SIZE);
-    printf("Worker threads: %d\n", thread_count);
-    printf("Evaluating %d sequential video frames...\n\n", NUM_FRAMES);
+    printf("Worker threads: %d | Repeats: %d | Profile: %s\n",
+           thread_count, repeats, profile);
+    printf("Evaluating %d sequential video frames...\n\n", frame_count);
 
     static FrameBuffer raw_frame;
     static FrameBuffer conditioned_frame;
@@ -193,51 +166,62 @@ int main(int argc, char **argv) {
     int saved_count = 0;
     int discarded_count = 0;
 
-    for (int f = 0; f < NUM_FRAMES; f++) {
+    for (int f = 0; f < frame_count; f++) {
         // Step A: Synthetic Frame Ingest (simulating sensor array intake)
-        for (int i = 0; i < FRAME_SIZE; i++) {
-            raw_frame.pixels[i] = (uint8_t)((i + f * 42) % 256);
+        if (strcmp(profile, "static") == 0) {
+            memset(raw_frame.pixels, 128, FRAME_SIZE);
+        } else if (strcmp(profile, "mixed") == 0) {
+            if (f == 0 || f % 5 == 0) {
+                for (int i = 0; i < FRAME_SIZE; i++) {
+                    raw_frame.pixels[i] = (uint8_t)((i + f * 42) % 256);
+                }
+            } else {
+                memset(raw_frame.pixels, 128, FRAME_SIZE);
+            }
+        } else {
+            for (int i = 0; i < FRAME_SIZE; i++) {
+                raw_frame.pixels[i] = (uint8_t)((i + f * 42) % 256);
+            }
         }
 
         // Step B: In-Line Tone Mapping Conditioning
         apply_tone_mapping(raw_frame.pixels, conditioned_frame.pixels,
-                           FRAME_SIZE, thread_count);
+                           FRAME_SIZE, thread_count, repeats);
 
-        // Extra Step B.5: Save the raw and conditioned frames for visual inspection
-        if (write_frame_screenshots(&raw_frame, &conditioned_frame, f + 1) != 0) {
-            perror("writing frame screenshots");
-            return EXIT_FAILURE;
+        // Keep screenshot I/O out of the multi-frame benchmark hot path.
+        if (f == 0) {
+            if (write_frame_screenshots(&raw_frame, &conditioned_frame, f + 1) != 0) {
+                perror("writing frame screenshots");
+                return EXIT_FAILURE;
+            }
         }
 
         // Step C: Frame Evaluation & Egress Logic
         if (f == 0) {
-            printf("Frame %d: Initial Keyframe -> STORED in Frame Buffer.\n", f + 1);
-            saved_count++;
+            if (strcmp(profile, "static") == 0) {
+                discarded_count++;
+            } else {
+                saved_count++;
+            }
         } else {
             int diff = evaluate_frame_difference(prev_frame.pixels,
                                                  conditioned_frame.pixels,
-                                                 FRAME_SIZE, thread_count);
+                                                 FRAME_SIZE, thread_count, repeats);
             if (diff > DIFF_THRESHOLD) {
-                printf("Frame %d: Mean Delta = %d (> Threshold %d) -> SAVED (Screenshot/Egress).\n",
-                       f + 1, diff, DIFF_THRESHOLD);
                 saved_count++;
             } else {
-                printf("Frame %d: Mean Delta = %d (<= Threshold %d) -> DISCARDED.\n",
-                       f + 1, diff, DIFF_THRESHOLD);
                 discarded_count++;
             }
         }
 
         // Update previous frame state buffer
-        for (int i = 0; i < FRAME_SIZE; i++) {
-            prev_frame.pixels[i] = conditioned_frame.pixels[i];
-        }
+        memcpy(prev_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
     }
 
     printf("\n=====================================================\n");
     printf("   IFPU Benchmark Processing Complete                \n");
     printf("   Total Frames: %d | Saved: %d | Discarded: %d     \n",
-           NUM_FRAMES, saved_count, discarded_count);
+           frame_count, saved_count, discarded_count);
     printf("=====================================================\n");
 
     return 0;
