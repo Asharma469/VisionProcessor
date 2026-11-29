@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <math.h>
 #include <errno.h>
+#include <pthread.h>
+#include <string.h>
 #include "bmp_writer.h"
 
 #define FRAME_WIDTH   128
@@ -15,6 +17,21 @@
 typedef struct {
     uint8_t pixels[FRAME_SIZE];
 } FrameBuffer;
+
+typedef struct {
+    int start;
+    int end;
+    const uint8_t *src;
+    uint8_t *dst;
+} ToneMapTask;
+
+typedef struct {
+    int start;
+    int end;
+    const uint8_t *prev;
+    const uint8_t *curr;
+    long accum_diff;
+} DifferenceTask;
 
 int write_frame_screenshots(const FrameBuffer *raw_frame,
                             const FrameBuffer *conditioned_frame,
@@ -51,30 +68,122 @@ int write_frame_screenshots(const FrameBuffer *raw_frame,
 }
 
 // 1. In-Line Image Conditioning: Lightweight Tone Mapping (Hansen et al., 2019)
-void apply_tone_mapping(const uint8_t *src, uint8_t *dst, int size) {
-    for (int i = 0; i < size; i++) {
-        float val = src[i] / 255.0f;
+static void *tone_mapping_worker(void *argument) {
+    ToneMapTask *task = (ToneMapTask *)argument;
+    for (int i = task->start; i < task->end; i++) {
+        float val = task->src[i] / 255.0f;
         // Non-linear sqrt curve balancing dark/bright pixel distribution
         float mapped = sqrtf(val) * TONE_GAIN;
         if (mapped > 1.0f) mapped = 1.0f;
-        dst[i] = (uint8_t)(mapped * 255.0f);
+        task->dst[i] = (uint8_t)(mapped * 255.0f);
+    }
+    return NULL;
+}
+
+void apply_tone_mapping(const uint8_t *src, uint8_t *dst,
+                        int size, int thread_count) {
+    ToneMapTask tasks[4];
+    pthread_t threads[4];
+
+    for (int worker = 0; worker < thread_count; worker++) {
+        tasks[worker].start = worker * size / thread_count;
+        tasks[worker].end = (worker + 1) * size / thread_count;
+        tasks[worker].src = src;
+        tasks[worker].dst = dst;
+    }
+
+    if (thread_count == 1) {
+        tone_mapping_worker(&tasks[0]);
+        return;
+    }
+
+    for (int worker = 0; worker < thread_count; worker++) {
+        if (pthread_create(&threads[worker], NULL,
+                           tone_mapping_worker, &tasks[worker]) != 0) {
+            perror("pthread_create");
+            exit(EXIT_FAILURE);
+        }
+    }
+    for (int worker = 0; worker < thread_count; worker++) {
+        pthread_join(threads[worker], NULL);
     }
 }
 
 // 2. Selective Egress Evaluation: Structural Frame Difference Checking
-int evaluate_frame_difference(const uint8_t *prev, const uint8_t *curr, int size) {
-    long accum_diff = 0;
-    for (int i = 0; i < size; i++) {
-        accum_diff += abs((int)curr[i] - (int)prev[i]);
+static void *difference_worker(void *argument) {
+    DifferenceTask *task = (DifferenceTask *)argument;
+    task->accum_diff = 0;
+    for (int i = task->start; i < task->end; i++) {
+        task->accum_diff += abs((int)task->curr[i] - (int)task->prev[i]);
     }
-    return (int)(accum_diff / size);
+    return NULL;
 }
 
-int main() {
+int evaluate_frame_difference(const uint8_t *prev, const uint8_t *curr,
+                              int size, int thread_count) {
+    DifferenceTask tasks[4];
+    pthread_t threads[4];
+    long total_diff = 0;
+
+    for (int worker = 0; worker < thread_count; worker++) {
+        tasks[worker].start = worker * size / thread_count;
+        tasks[worker].end = (worker + 1) * size / thread_count;
+        tasks[worker].prev = prev;
+        tasks[worker].curr = curr;
+    }
+
+    if (thread_count == 1) {
+        difference_worker(&tasks[0]);
+        return (int)(tasks[0].accum_diff / size);
+    }
+
+    for (int worker = 0; worker < thread_count; worker++) {
+        if (pthread_create(&threads[worker], NULL,
+                           difference_worker, &tasks[worker]) != 0) {
+            perror("pthread_create");
+            exit(EXIT_FAILURE);
+        }
+    }
+    for (int worker = 0; worker < thread_count; worker++) {
+        pthread_join(threads[worker], NULL);
+        total_diff += tasks[worker].accum_diff;
+    }
+    return (int)(total_diff / size);
+}
+
+static int parse_thread_count(const char *text) {
+    char *end;
+    long value;
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (errno != 0 || *text == '\0' || *end != '\0' ||
+        (value != 1 && value != 2 && value != 4)) {
+        return -1;
+    }
+    return (int)value;
+}
+
+int main(int argc, char **argv) {
+    int thread_count = 1;
+    if (argc > 1) {
+        if (strcmp(argv[1], "--threads") == 0 && argc == 3) {
+            thread_count = parse_thread_count(argv[2]);
+        } else {
+            thread_count = -1;
+        }
+    }
+    if (thread_count < 0) {
+        fprintf(stderr,
+                "Usage: %s [--threads 1|2|4]\n",
+                argv[0]);
+        return EXIT_FAILURE;
+    }
+
     printf("=====================================================\n");
     printf("   IFPU Frame Processing Benchmark Initialized      \n");
     printf("=====================================================\n");
     printf("Resolution: %dx%d (%d Bytes per frame)\n", FRAME_WIDTH, FRAME_HEIGHT, FRAME_SIZE);
+    printf("Worker threads: %d\n", thread_count);
     printf("Evaluating %d sequential video frames...\n\n", NUM_FRAMES);
 
     static FrameBuffer raw_frame;
@@ -91,7 +200,8 @@ int main() {
         }
 
         // Step B: In-Line Tone Mapping Conditioning
-        apply_tone_mapping(raw_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
+        apply_tone_mapping(raw_frame.pixels, conditioned_frame.pixels,
+                           FRAME_SIZE, thread_count);
 
         // Extra Step B.5: Save the raw and conditioned frames for visual inspection
         if (write_frame_screenshots(&raw_frame, &conditioned_frame, f + 1) != 0) {
@@ -104,7 +214,9 @@ int main() {
             printf("Frame %d: Initial Keyframe -> STORED in Frame Buffer.\n", f + 1);
             saved_count++;
         } else {
-            int diff = evaluate_frame_difference(prev_frame.pixels, conditioned_frame.pixels, FRAME_SIZE);
+            int diff = evaluate_frame_difference(prev_frame.pixels,
+                                                 conditioned_frame.pixels,
+                                                 FRAME_SIZE, thread_count);
             if (diff > DIFF_THRESHOLD) {
                 printf("Frame %d: Mean Delta = %d (> Threshold %d) -> SAVED (Screenshot/Egress).\n",
                        f + 1, diff, DIFF_THRESHOLD);
